@@ -267,8 +267,17 @@ The test run compiles the whole server with `tsc` and then executes the `node:te
 * Weapon switcher, movement stick, haptics for shot / hit / kill / damage / reload / warning.
 * Typed network protocol, ping/pong clock sync, pose streaming at 20Hz.
 
-**Docs**
+**Docs and CI**
 * This README replaces the "reconstructed starter" documentation.
+* Two GitHub Actions workflows are included in `real-war-ar/.github/workflows/`
+  (`server-tests.yml` runs the 90 backend tests, `android-debug.yml` builds the debug APK). The
+  project lives in the `real-war-ar/` subdirectory of the repository, but GitHub only reads
+  workflow definitions from `.github/workflows/` **at the repository root** - copy them there once
+  to activate the automation:
+
+  ```bash
+  cp real-war-ar/.github/workflows/*.yml .github/workflows/
+  ```
 
 ---
 
