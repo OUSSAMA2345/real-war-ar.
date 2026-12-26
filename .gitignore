@@ -1,0 +1,26 @@
+# Node / server
+node_modules/
+dist/
+npm-debug.log*
+*.tsbuildinfo
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+captures/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Generated project archive (deliverable, not source)
+real-war-ar-v*.zip
