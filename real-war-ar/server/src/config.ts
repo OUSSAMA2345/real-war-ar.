@@ -5,7 +5,7 @@
  * the server and the tests all speak the same numbers.
  */
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 /* ------------------------------------------------------------------ room */
 export const MAX_PLAYERS_PER_ROOM = 10;
@@ -14,6 +14,36 @@ export const MAX_HP = 100;
 export const RESPAWN_DELAY_MS = 3000;
 export const SPAWN_PROTECTION_MS = 2000;
 export const SPAWN_RING_RADIUS_M = 6;
+
+/* ---------------------------------------------------------------- match */
+export const MATCH = {
+  DEFAULT_MODE: 'RESPAWN',
+  DEFAULT_DURATION_MS: 5 * 60_000,
+  MIN_DURATION_MS: 10_000,
+  MAX_DURATION_MS: 30 * 60_000,
+  DEFAULT_SCORE_LIMIT: 10,
+  MIN_SCORE_LIMIT: 1,
+  MAX_SCORE_LIMIT: 100,
+  KILL_SCORE: 100,
+} as const;
+
+/* --------------------------------------------------------------- pickups */
+export const PICKUPS = {
+  HEALTH_AMOUNT: 40,
+  RESPAWN_MS: 15_000,
+  RADIUS_M: 1.5,
+  RING_RADIUS_M: 3,
+} as const;
+
+/* --------------------------------------------------------------- grenade */
+export const GRENADE = {
+  COOLDOWN_MS: 12_000,
+  FUSE_MS: 1_000,
+  THROW_DISTANCE_M: 6,
+  BLAST_RADIUS_M: 3.5,
+  MAX_DAMAGE: 60,
+  SELF_DAMAGE_FACTOR: 0.5,
+} as const;
 
 /* --------------------------------------------------------------- hitbox */
 /** Player hitbox: 1m x 1m x 2m, phone centered, axis aligned to the arena frame. */

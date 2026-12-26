@@ -2,11 +2,15 @@ import {
   ANTI_CHEAT,
   AABB_EXPAND,
   HEAD_BAND_FROM_BASE_M,
+  GRENADE,
   HUD,
+  MATCH,
   MAX_HP,
   MAX_PLAYERS_PER_ROOM,
   MIN_PLAYERS_TO_START,
   NETWORK,
+  PICKUPS,
+  PROTOCOL_VERSION,
   RESPAWN_DELAY_MS,
   SPAWN_PROTECTION_MS,
   SPAWN_RING_RADIUS_M,
@@ -18,7 +22,20 @@ import { dirToFrame, frameGapMeters, worldToFrame, yawDifferenceDeg, type ArenaF
 import { PoseHistory } from './history.js';
 import { hitbox, expandAabb, rayAabb } from './math/rayAabb.js';
 import { distance, isFiniteVec, normalize, type Vec3 } from './math/vec.js';
-import { ERROR_REASONS, type ClientMessage, type PlayerPublic, type ServerMessage } from './protocol.js';
+import {
+  ERROR_REASONS,
+  type ClientMessage,
+  type MatchConfigInput,
+  type MatchEndReason,
+  type MatchMode,
+  type MatchPhase,
+  type MatchPublic,
+  type PickupKind,
+  type PickupPublic,
+  type PlayerPublic,
+  type ScoreboardEntry,
+  type ServerMessage,
+} from './protocol.js';
 import { TrackingGate, type TrackingState } from './tracking.js';
 import {
   WEAPONS,
@@ -60,6 +77,9 @@ export interface Player {
   tracking: TrackingGate;
   kills: number;
   deaths: number;
+  damageDealt: number;
+  grenadeCooldownEndsAt: number;
+  grenadeGuard: SequenceGuard;
   lastShotServerT: number;
   lastShotAt: number;
   lastShotWeapon: WeaponId | null;
@@ -74,9 +94,17 @@ export interface Outbound {
   message: ServerMessage;
 }
 
-export interface RoomOptions {
+export interface RoomOptions extends MatchConfigInput {
   now?: () => number;
   rng?: Rng;
+}
+
+interface PickupState extends PickupPublic {}
+interface GrenadeState {
+  id: string;
+  playerId: string;
+  position: Vec3;
+  explodeAt: number;
 }
 
 interface ShotOutcome {
@@ -102,6 +130,17 @@ export class GameRoom {
   frame: ArenaFrame | null = null;
   active = false;
   createdAt: number;
+  mode: MatchMode;
+  phase: MatchPhase = 'LOBBY';
+  matchStartedAt = 0;
+  matchEndsAt = 0;
+  matchDurationMs: number;
+  scoreLimit: number;
+  winnerId: string | null = null;
+  endReason: MatchEndReason | null = null;
+  readonly pickups: PickupState[] = [];
+  private readonly grenades: GrenadeState[] = [];
+  private grenadeSeq = 0;
 
   onSend: (out: Outbound) => void = () => {};
 
@@ -115,6 +154,10 @@ export class GameRoom {
     this.now = opts.now ?? (() => Date.now());
     this.rng = opts.rng ?? Math.random;
     this.createdAt = this.now();
+    this.mode = opts.mode === 'ELIMINATION' ? 'ELIMINATION' : MATCH.DEFAULT_MODE;
+    this.matchDurationMs = clampMatchDuration(opts.durationMs);
+    this.scoreLimit = clampScoreLimit(opts.scoreLimit);
+    this.resetPickups();
   }
 
   /* ------------------------------------------------------------- helpers */
@@ -177,6 +220,9 @@ export class GameRoom {
       tracking: new TrackingGate(),
       kills: 0,
       deaths: 0,
+      damageDealt: 0,
+      grenadeCooldownEndsAt: 0,
+      grenadeGuard: new SequenceGuard(),
       lastShotServerT: 0,
       lastShotAt: 0,
       lastShotWeapon: null,
@@ -192,7 +238,19 @@ export class GameRoom {
     const player = this.players.get(id);
     if (!player) return;
     this.players.delete(id);
-    if (this.active && this.players.size > 0) this.broadcastRoomState();
+    if (this.active) {
+      if (this.mode === 'ELIMINATION' && this.players.size === 1) {
+        const winner = [...this.players.values()][0];
+        this.finishMatch(winner.id, 'FORFEIT');
+        return;
+      }
+      if (this.players.size === 0) {
+        this.active = false;
+        this.phase = 'LOBBY';
+        return;
+      }
+    }
+    if (this.players.size > 0) this.broadcastRoomState();
   }
 
   /* ------------------------------------------------------------ messages */
@@ -213,7 +271,7 @@ export class GameRoom {
         this.handleCalibrate(player, msg.origin, msg.yaw);
         break;
       case 'START':
-        this.handleStart(player);
+        this.handleStart(player, msg);
         break;
       case 'POSE':
         this.handlePose(player, msg);
@@ -229,6 +287,9 @@ export class GameRoom {
         break;
       case 'RESPAWN':
         this.handleRespawn(player);
+        break;
+      case 'THROW_GRENADE':
+        this.handleGrenade(player, msg);
         break;
       default:
         break;
@@ -267,7 +328,7 @@ export class GameRoom {
     this.broadcastRoomState();
   }
 
-  private handleStart(player: Player): void {
+  private handleStart(player: Player, config: MatchConfigInput = {}): void {
     if (this.players.size < MIN_PLAYERS_TO_START) {
       this.error(player, ERROR_REASONS.NOT_ENOUGH_PLAYERS);
       return;
@@ -276,8 +337,18 @@ export class GameRoom {
       this.error(player, ERROR_REASONS.NOT_CALIBRATED);
       return;
     }
+    if (config.mode === 'ELIMINATION' || config.mode === 'RESPAWN') this.mode = config.mode;
+    if (config.durationMs !== undefined) this.matchDurationMs = clampMatchDuration(config.durationMs);
+    if (config.scoreLimit !== undefined) this.scoreLimit = clampScoreLimit(config.scoreLimit);
     this.active = true;
+    this.phase = 'ACTIVE';
+    this.winnerId = null;
+    this.endReason = null;
     const now = this.now();
+    this.matchStartedAt = now;
+    this.matchEndsAt = now + this.matchDurationMs;
+    this.grenades.length = 0;
+    this.resetPickups();
     let index = 0;
     for (const p of this.players.values()) {
       p.spawnIndex = index++;
@@ -288,13 +359,139 @@ export class GameRoom {
       p.reloadWeapon = null;
       p.kills = 0;
       p.deaths = 0;
+      p.damageDealt = 0;
+      p.grenadeCooldownEndsAt = 0;
+      for (const key of Object.keys(WEAPONS) as WeaponId[]) p.ammo[key] = WEAPONS[key].magazine;
       p.tracking.reset();
       p.strikes.reset();
       p.cheatLocked = false;
       p.position = this.spawnPoint(p.spawnIndex);
     }
+    this.broadcast({ type: 'MATCH_START', match: this.matchPublic(), scoreboard: this.scoreboard(), pickups: this.pickupsPublic() });
     this.broadcastRoomState();
     this.broadcastState();
+  }
+
+  matchPublic(): MatchPublic {
+    const now = this.now();
+    return {
+      mode: this.mode,
+      phase: this.phase,
+      startedAt: this.matchStartedAt,
+      endsAt: this.matchEndsAt,
+      remainingMs: this.phase === 'ACTIVE' ? Math.max(0, this.matchEndsAt - now) : 0,
+      durationMs: this.matchDurationMs,
+      scoreLimit: this.scoreLimit,
+      winnerId: this.winnerId,
+      endReason: this.endReason,
+    };
+  }
+
+  scoreOf(player: Player): number {
+    return player.kills * MATCH.KILL_SCORE + player.damageDealt;
+  }
+
+  scoreboard(): ScoreboardEntry[] {
+    return [...this.players.values()]
+      .map((p) => ({
+        playerId: p.id,
+        name: p.name,
+        score: this.scoreOf(p),
+        kills: p.kills,
+        deaths: p.deaths,
+        damageDealt: p.damageDealt,
+        hp: p.hp,
+        alive: p.alive,
+      }))
+      .sort((a, b) => b.score - a.score || b.kills - a.kills || a.deaths - b.deaths || b.hp - a.hp || a.name.localeCompare(b.name));
+  }
+
+  private broadcastScoreboard(): void {
+    this.broadcast({ type: 'SCOREBOARD', match: this.matchPublic(), scoreboard: this.scoreboard() });
+  }
+
+  private finishMatch(winnerId: string | null, reason: MatchEndReason): void {
+    if (this.phase !== 'ACTIVE') return;
+    this.active = false;
+    this.phase = 'FINISHED';
+    this.winnerId = winnerId;
+    this.endReason = reason;
+    this.grenades.length = 0;
+    const winner = winnerId ? this.players.get(winnerId) : undefined;
+    this.broadcast({
+      type: 'MATCH_END',
+      match: this.matchPublic(),
+      winnerId,
+      winnerName: winner?.name ?? null,
+      reason,
+      scoreboard: this.scoreboard(),
+    });
+    this.broadcastRoomState();
+    this.broadcastState();
+  }
+
+  private checkMatchEnd(): void {
+    if (!this.active || this.phase !== 'ACTIVE') return;
+    if (this.mode === 'ELIMINATION') {
+      const alive = [...this.players.values()].filter((p) => p.alive);
+      if (this.players.size >= MIN_PLAYERS_TO_START && alive.length <= 1) {
+        this.finishMatch(alive[0]?.id ?? this.scoreboard()[0]?.playerId ?? null, 'ELIMINATION');
+      }
+      return;
+    }
+    const leader = [...this.players.values()].find((p) => p.kills >= this.scoreLimit);
+    if (leader) this.finishMatch(leader.id, 'SCORE_LIMIT');
+  }
+
+  private resetPickups(): void {
+    const defs: { id: string; kind: PickupKind; angle: number }[] = [
+      { id: 'health-1', kind: 'HEALTH', angle: 0 },
+      { id: 'ammo-1', kind: 'AMMO', angle: Math.PI / 2 },
+      { id: 'health-2', kind: 'HEALTH', angle: Math.PI },
+      { id: 'ammo-2', kind: 'AMMO', angle: (3 * Math.PI) / 2 },
+    ];
+    this.pickups.length = 0;
+    for (const d of defs) {
+      this.pickups.push({
+        id: d.id,
+        kind: d.kind,
+        position: { x: Math.sin(d.angle) * PICKUPS.RING_RADIUS_M, y: 1, z: Math.cos(d.angle) * PICKUPS.RING_RADIUS_M },
+        available: true,
+        respawnAt: 0,
+      });
+    }
+  }
+
+  pickupsPublic(): PickupPublic[] {
+    return this.pickups.map((p) => ({ ...p, position: { ...p.position } }));
+  }
+
+  private tryPickups(player: Player): void {
+    if (!this.active || !player.alive) return;
+    const now = this.now();
+    for (const pickup of this.pickups) {
+      if (!pickup.available || distance(player.position, pickup.position) > PICKUPS.RADIUS_M) continue;
+      if (pickup.kind === 'HEALTH') {
+        if (player.hp >= MAX_HP) continue;
+        player.hp = Math.min(MAX_HP, player.hp + PICKUPS.HEALTH_AMOUNT);
+      } else {
+        const needsAmmo = (Object.keys(WEAPONS) as WeaponId[]).some((k) => player.ammo[k] < WEAPONS[k].magazine);
+        if (!needsAmmo) continue;
+        for (const key of Object.keys(WEAPONS) as WeaponId[]) player.ammo[key] = WEAPONS[key].magazine;
+        player.reloadWeapon = null;
+        player.reloadEndsAt = 0;
+      }
+      pickup.available = false;
+      pickup.respawnAt = now + PICKUPS.RESPAWN_MS;
+      this.broadcast({
+        type: 'PICKUP_TAKEN',
+        pickupId: pickup.id,
+        kind: pickup.kind,
+        playerId: player.id,
+        hp: player.hp,
+        respawnAt: pickup.respawnAt,
+      });
+    }
   }
 
   private spawnPoint(index: number): Vec3 {
@@ -360,6 +557,7 @@ export class GameRoom {
     player.lastPoseServerT = poseServerT;
     player.lastPoseAt = now;
     player.history.push(poseServerT, accepted, forward);
+    this.tryPickups(player);
 
     const serverPoseAge = now - poseServerT;
     const trackingOk = clientTracking === 'OK' && serverPoseAge <= TRACKING.DEGRADED_POSE_AGE_MS;
@@ -578,33 +776,12 @@ export class GameRoom {
         protectedVictim = true;
         continue;
       }
-      const applied = Math.min(hit.damage, target.hp);
-      target.hp = Math.max(0, target.hp - hit.damage);
-      totalDamage += applied;
-      this.send(target, {
-        type: 'DAMAGE',
-        attackerId: shooter.id,
-        damage: applied,
-        hp: target.hp,
-        headshot: hit.headshot,
-        dirX: dir.x,
-        dirZ: dir.z,
-      });
-      if (target.hp <= 0) {
-        target.alive = false;
-        target.respawnAt = now + RESPAWN_DELAY_MS;
-        target.deaths += 1;
-        shooter.kills += 1;
-        killed = true;
-        this.broadcast({
-          type: 'DEATH',
-          victimId: target.id,
-          killerId: shooter.id,
-          weapon,
-          headshot: hit.headshot,
-        });
-      }
+      const applied = this.applyDamage(shooter, target, hit.damage, weapon, hit.headshot, dir);
+      totalDamage += applied.damage;
+      if (applied.killed) killed = true;
     }
+    if (totalDamage > 0) this.broadcastScoreboard();
+    this.checkMatchEnd();
 
     if (protectedVictim && totalDamage === 0) {
       return {
@@ -625,6 +802,134 @@ export class GameRoom {
       distance: primary.distance,
       protectedVictim,
     };
+  }
+
+  /** Single authoritative damage path for bullets and grenades. */
+  private applyDamage(
+    attacker: Player,
+    target: Player,
+    rawDamage: number,
+    weapon: WeaponId | 'GRENADE',
+    headshot: boolean,
+    dir: Vec3,
+  ): { damage: number; killed: boolean } {
+    if (!target.alive || rawDamage <= 0) return { damage: 0, killed: false };
+    const applied = Math.min(Math.round(rawDamage), target.hp);
+    target.hp = Math.max(0, target.hp - applied);
+    if (attacker !== target) attacker.damageDealt += applied;
+    this.send(target, {
+      type: 'DAMAGE',
+      attackerId: attacker.id,
+      damage: applied,
+      hp: target.hp,
+      headshot,
+      dirX: dir.x,
+      dirZ: dir.z,
+    });
+    if (target.hp > 0) return { damage: applied, killed: false };
+    target.alive = false;
+    target.deaths += 1;
+    if (attacker !== target) attacker.kills += 1;
+    target.respawnAt = this.mode === 'RESPAWN' ? this.now() + RESPAWN_DELAY_MS : 0;
+    this.broadcast({
+      type: 'DEATH',
+      victimId: target.id,
+      killerId: attacker.id,
+      weapon,
+      headshot,
+    });
+    return { damage: applied, killed: true };
+  }
+
+  private handleGrenade(
+    player: Player,
+    msg: Extract<ClientMessage, { type: 'THROW_GRENADE' }>,
+  ): void {
+    const now = this.now();
+    if (!this.active) {
+      this.error(player, this.phase === 'FINISHED' ? ERROR_REASONS.MATCH_FINISHED : ERROR_REASONS.MATCH_NOT_ACTIVE);
+      return;
+    }
+    if (!player.alive) { this.error(player, ERROR_REASONS.DEAD); return; }
+    if (!player.grenadeGuard.accept(msg.seq)) {
+      player.strikes.add('replay');
+      this.error(player, ERROR_REASONS.REPLAY_DETECTED, 'grenade seq');
+      return;
+    }
+    if (!player.calibration || !this.frame) { this.error(player, ERROR_REASONS.NOT_CALIBRATED); return; }
+    if (player.tracking.firingDisabled) { this.error(player, ERROR_REASONS.FIRING_DISABLED_TRACKING, player.tracking.state); return; }
+    if (player.cheatLocked) { this.error(player, ERROR_REASONS.CHEAT_DETECTED, 'firing locked'); return; }
+    if (now < player.grenadeCooldownEndsAt) {
+      this.error(player, ERROR_REASONS.GRENADE_COOLDOWN, String(player.grenadeCooldownEndsAt - now));
+      return;
+    }
+    if (!isFiniteVec(msg.origin) || !isFiniteVec(msg.direction)) { this.error(player, 'INVALID_JSON', 'bad grenade'); return; }
+    const originPlayerFrame = worldToFrame(msg.origin, player.calibration);
+    const origin = worldToFrame(originPlayerFrame, this.frame);
+    if (distance(origin, player.position) > ANTI_CHEAT.ORIGIN_PLAUSIBILITY_M) {
+      player.strikes.add('origin');
+      this.error(player, ERROR_REASONS.ORIGIN_IMPLAUSIBLE, distance(origin, player.position).toFixed(2));
+      return;
+    }
+    const dirRaw = normalize(msg.direction);
+    if (!dirRaw) { this.error(player, 'INVALID_JSON', 'bad grenade direction'); return; }
+    const dirArena = dirToFrame(dirToFrame(dirRaw, player.calibration), this.frame);
+    const horizontal = Math.hypot(dirArena.x, dirArena.z);
+    const dir = horizontal > 0.01
+      ? { x: dirArena.x / horizontal, y: 0, z: dirArena.z / horizontal }
+      : { x: player.forward.x, y: 0, z: player.forward.z };
+    const position: Vec3 = {
+      x: player.position.x + dir.x * GRENADE.THROW_DISTANCE_M,
+      y: 1,
+      z: player.position.z + dir.z * GRENADE.THROW_DISTANCE_M,
+    };
+    player.grenadeCooldownEndsAt = now + GRENADE.COOLDOWN_MS;
+    const grenade: GrenadeState = {
+      id: `g${++this.grenadeSeq}`,
+      playerId: player.id,
+      position,
+      explodeAt: now + GRENADE.FUSE_MS,
+    };
+    this.grenades.push(grenade);
+    this.broadcast({
+      type: 'GRENADE_THROWN',
+      grenadeId: grenade.id,
+      playerId: player.id,
+      position,
+      explodeAt: grenade.explodeAt,
+      cooldownEndsAt: player.grenadeCooldownEndsAt,
+    });
+  }
+
+  private explodeGrenade(grenade: GrenadeState): void {
+    const attacker = this.players.get(grenade.playerId);
+    if (!attacker || !this.active) return;
+    const now = this.now();
+    const hits: { playerId: string; damage: number; killed: boolean }[] = [];
+    for (const target of this.players.values()) {
+      if (!target.alive || now < target.protectedUntil) continue;
+      const d = distance(target.position, grenade.position);
+      if (d > GRENADE.BLAST_RADIUS_M) continue;
+      let damage = GRENADE.MAX_DAMAGE * (1 - d / GRENADE.BLAST_RADIUS_M);
+      if (target === attacker) damage *= GRENADE.SELF_DAMAGE_FACTOR;
+      if (damage < 1) continue;
+      const dir = normalize({
+        x: target.position.x - grenade.position.x,
+        y: 0,
+        z: target.position.z - grenade.position.z,
+      }) ?? { x: 0, y: 0, z: -1 };
+      const applied = this.applyDamage(attacker, target, damage, 'GRENADE', false, dir);
+      if (applied.damage > 0) hits.push({ playerId: target.id, damage: applied.damage, killed: applied.killed });
+    }
+    this.broadcast({
+      type: 'GRENADE_EXPLODED',
+      grenadeId: grenade.id,
+      playerId: attacker.id,
+      position: grenade.position,
+      hits,
+    });
+    if (hits.length) this.broadcastScoreboard();
+    this.checkMatchEnd();
   }
 
   private handleReload(player: Player, weapon?: WeaponId): void {
@@ -662,7 +967,7 @@ export class GameRoom {
 
   private handleRespawn(player: Player): void {
     const now = this.now();
-    if (player.alive || now < player.respawnAt) return;
+    if (!this.active || this.mode !== 'RESPAWN' || player.alive || player.respawnAt === 0 || now < player.respawnAt) return;
     this.respawn(player, now);
   }
 
@@ -692,6 +997,28 @@ export class GameRoom {
   tick(): void {
     const now = this.now();
 
+    if (this.active && this.phase === 'ACTIVE' && now >= this.matchEndsAt) {
+      this.finishMatch(this.scoreboard()[0]?.playerId ?? null, 'TIME');
+      return;
+    }
+    if (this.active) {
+      for (let i = this.grenades.length - 1; i >= 0; i--) {
+        if (now >= this.grenades[i].explodeAt) {
+          const [grenade] = this.grenades.splice(i, 1);
+          this.explodeGrenade(grenade);
+          if (!this.active) return;
+        }
+      }
+      for (const pickup of this.pickups) {
+        if (!pickup.available && pickup.respawnAt > 0 && now >= pickup.respawnAt) {
+          pickup.available = true;
+          pickup.respawnAt = 0;
+          this.broadcast({ type: 'PICKUP_SPAWNED', pickup: { ...pickup, position: { ...pickup.position } } });
+        }
+      }
+      for (const player of this.players.values()) this.tryPickups(player);
+    }
+
     for (const player of this.players.values()) {
       if (player.reloadWeapon && now >= player.reloadEndsAt) {
         const weapon = player.reloadWeapon;
@@ -700,7 +1027,7 @@ export class GameRoom {
         player.reloadEndsAt = 0;
         this.broadcast({ type: 'RELOAD_END', playerId: player.id, weapon });
       }
-      if (!player.alive && player.respawnAt > 0 && now >= player.respawnAt) {
+      if (this.active && this.mode === 'RESPAWN' && !player.alive && player.respawnAt > 0 && now >= player.respawnAt) {
         this.respawn(player, now);
       }
       // Tracking gate is refreshed from the server side pose age as well.
@@ -741,19 +1068,22 @@ export class GameRoom {
       forward: player.forward,
       kills: player.kills,
       deaths: player.deaths,
+      score: this.scoreOf(player),
+      damageDealt: player.damageDealt,
+      grenadeCooldownEndsAt: player.grenadeCooldownEndsAt,
     };
   }
 
   broadcastState(): void {
     const players: PlayerPublic[] = [];
     for (const p of this.players.values()) players.push(this.publicState(p));
-    this.broadcast({ type: 'STATE', serverTime: this.now(), players });
+    this.broadcast({ type: 'STATE', serverTime: this.now(), players, match: this.matchPublic(), scoreboard: this.scoreboard(), pickups: this.pickupsPublic() });
   }
 
   broadcastRoomState(): void {
     const players: PlayerPublic[] = [];
     for (const p of this.players.values()) players.push(this.publicState(p));
-    this.broadcast({ type: 'ROOM_STATE', roomCode: this.code, active: this.active, players });
+    this.broadcast({ type: 'ROOM_STATE', roomCode: this.code, active: this.active, players, match: this.matchPublic(), scoreboard: this.scoreboard(), pickups: this.pickupsPublic() });
   }
 
   welcome(player: Player): void {
@@ -762,7 +1092,7 @@ export class GameRoom {
       playerId: player.id,
       roomCode: this.code,
       serverTime: this.now(),
-      protocol: 3,
+      protocol: PROTOCOL_VERSION,
       weapons: Object.values(WEAPONS),
       config: {
         maxHp: MAX_HP,
@@ -779,6 +1109,14 @@ export class GameRoom {
         headBandFromBaseM: HEAD_BAND_FROM_BASE_M,
         fovHipDeg: HUD.FOV_HIP_DEG,
         fovAdsDeg: HUD.FOV_ADS_DEG,
+        matchDurationMs: this.matchDurationMs,
+        scoreLimit: this.scoreLimit,
+        pickupHealthAmount: PICKUPS.HEALTH_AMOUNT,
+        pickupRespawnMs: PICKUPS.RESPAWN_MS,
+        grenadeCooldownMs: GRENADE.COOLDOWN_MS,
+        grenadeFuseMs: GRENADE.FUSE_MS,
+        grenadeBlastRadiusM: GRENADE.BLAST_RADIUS_M,
+        grenadeMaxDamage: GRENADE.MAX_DAMAGE,
       },
     });
   }
@@ -787,4 +1125,15 @@ export class GameRoom {
 /** Damage helper kept separate so tests can exercise the falloff table. */
 function damageFor(spec: WeaponSpec, distance: number, headshot: boolean): number {
   return damageAtRange(spec, distance, headshot);
+}
+
+
+function clampMatchDuration(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return MATCH.DEFAULT_DURATION_MS;
+  return Math.min(MATCH.MAX_DURATION_MS, Math.max(MATCH.MIN_DURATION_MS, Math.round(value)));
+}
+
+function clampScoreLimit(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return MATCH.DEFAULT_SCORE_LIMIT;
+  return Math.min(MATCH.MAX_SCORE_LIMIT, Math.max(MATCH.MIN_SCORE_LIMIT, Math.round(value)));
 }

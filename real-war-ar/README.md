@@ -21,6 +21,8 @@ This release turns the reconstructed starter into a playable, server-authoritati
 | ARCore session, camera feed and procedural arena markers (OpenGL) | **implemented, not device tested** |
 | 4 weapon system on client and server | **implemented** |
 | Backend bug hunt, new test suites, green test run | **done – see section 7** |
+| Match modes (Elimination + Respawn/Score), timer, scoreboard, winner | **implemented + unit tested** |
+| Health/ammo pickups + cooldown grenade (server authoritative) | **implemented + unit tested** |
 
 Honest limitations: the Android APK was **not** compiled and **not** tested on a physical ARCore phone
 in this environment (no Android SDK / JDK available in the sandbox). The server is fully compiled,
@@ -47,7 +49,7 @@ real-war-ar/
 │   │   ├── frame.ts             # arena frame (origin + marker yaw) transforms
 │   │   ├── rng.ts               # deterministic RNG for reproducible spread
 │   │   └── math/                # vectors and ray/AABB
-│   └── tests/                   # 90 automated tests (node:test)
+│   └── tests/                   # 100 automated tests (node:test)
 └── android/                     # native Kotlin + ARCore + Jetpack Compose client
     └── app/src/main/java/com/realwar/ar/
         ├── MainActivity.kt      # activity, permissions, lobby / HUD switching
@@ -75,7 +77,7 @@ Useful environment variables:
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP + WebSocket port |
 
-Health check: `GET /health` returns `{"ok":true,"rooms":n,"players":m,"protocol":3}`.
+Health check: `GET /health` returns `{"ok":true,"rooms":n,"players":m,"protocol":4}`.
 
 Docker:
 
@@ -164,7 +166,44 @@ The client only sends **intent** (`POSE`, `FIRE`, `RELOAD`, `SWITCH_WEAPON`, `RE
 
 Three anti cheat strikes of the same kind flag the player and block firing permanently.
 
-### 5.5 HUD specification (landscape)
+### 5.5 Match modes, timer, scoreboard and winner
+
+The host picks the mode at room creation or match start
+(`CREATE_ROOM` / `START` with `{mode, durationMs, scoreLimit}`; defaults:
+`RESPAWN`, 5 minutes, first to 10 kills). Duration is clamped to 10s–30min,
+score limit to 1–100, both server-side.
+
+| Mode | Respawn | Match ends when |
+| --- | --- | --- |
+| `ELIMINATION` | no – dead players stay dead | one player is left alive (or the timer expires) |
+| `RESPAWN` | yes – 3s delay + 2s spawn protection | a player reaches the kill score limit (or the timer expires) |
+
+* The server owns the match clock: `MATCH_START`, then `match.remainingMs`
+  in every `STATE`/`ROOM_STATE` snapshot. At expiry the highest score wins.
+* **Score** = `kills x 100 + damageDealt`. The sorted **scoreboard**
+  (score, kills, deaths, damage, hp, alive) rides in every snapshot and is
+  also broadcast as `SCOREBOARD` after any damage.
+* The server declares the result with `MATCH_END {winnerId, winnerName,
+  reason: ELIMINATION|SCORE_LIMIT|TIME|FORFEIT, scoreboard}` – the client
+  only renders the winner screen from that. Firing after the end is rejected.
+* `START` again after `MATCH_END` resets health, ammo, score and the timer.
+
+### 5.6 Pickups and grenade
+
+* Four pickups spawn in the arena at match start on a 3m ring:
+  2x **HEALTH** (+40 HP, capped at 100) and 2x **AMMO** (refills every
+  magazine, clears reload). Walk within 1.5m to take one – the server checks
+  the accepted pose, never a client claim. A pickup is not consumed when it
+  would give nothing (full health / full ammo) and respawns after 15s
+  (`PICKUP_TAKEN` / `PICKUP_SPAWNED`; live list in every snapshot).
+* **Grenade** (`THROW_GRENADE {seq, t, origin, direction}`): server-validated
+  origin/tracking/alive checks, **12s cooldown** (`GRENADE_COOLDOWN` error),
+  lands 6m ahead of the thrower, 1s fuse, 3.5m blast radius, up to 60 damage
+  with linear falloff (self-damage halved, spawn protection absorbs).
+  `GRENADE_THROWN` / `GRENADE_EXPLODED` are broadcast; kills credit the
+  thrower on the scoreboard and can end an elimination match.
+
+### 5.7 HUD specification (landscape)
 
 | Element | Spec |
 | --- | --- |
@@ -193,11 +232,13 @@ project contains no models, textures, icons or third party assets.
 Client → server:
 
 ```
-CREATE_ROOM {name?}            JOIN_ROOM {roomCode, name?}      LEAVE_ROOM
-CALIBRATE {origin{x,y,z}, yaw} START
+CREATE_ROOM {name?, mode?, durationMs?, scoreLimit?}
+JOIN_ROOM {roomCode, name?}    LEAVE_ROOM
+CALIBRATE {origin{x,y,z}, yaw} START {mode?, durationMs?, scoreLimit?}
 POSE  {seq, t, position, forward, poseAgeMs, tracking}
 FIRE  {seq, weapon, t, origin, direction, ads}
 RELOAD{seq, weapon?}           SWITCH_WEAPON {weapon}            RESPAWN
+THROW_GRENADE {seq, t, origin, direction}
 PING  {clientTime}             PONG {clientTime, serverTime}
 ```
 
@@ -205,7 +246,13 @@ Server → client:
 
 ```
 WELCOME {playerId, roomCode, serverTime, protocol, weapons, config}
-ROOM_STATE {roomCode, active, players[]}        STATE {serverTime, players[]}
+ROOM_STATE {roomCode, active, players[], match, scoreboard, pickups[]}
+STATE {serverTime, players[], match, scoreboard, pickups[]}
+MATCH_START {match, scoreboard, pickups[]}      SCOREBOARD {match, scoreboard}
+MATCH_END {match, winnerId, winnerName, reason, scoreboard}
+PICKUP_SPAWNED {pickup}        PICKUP_TAKEN {pickupId, kind, playerId, hp, respawnAt}
+GRENADE_THROWN {grenadeId, playerId, position, explodeAt, cooldownEndsAt}
+GRENADE_EXPLODED {grenadeId, playerId, position, hits[]}
 ARENA_FRAME {origin, yaw}
 SHOT {shooterId, weapon, result, damage, victimId, headshot, distance, protectedVictim}
 DAMAGE {attackerId, damage, hp, headshot, dirX, dirZ}
@@ -238,8 +285,9 @@ The test run compiles the whole server with `tsc` and then executes the `node:te
 | `tests/clock.test.ts` | 6 | client clock estimation |
 | `tests/room.test.ts` | 29 | damage, head shots, falloff, ammo, reload, respawn, protection, lag compensation, replay, origin plausibility, frame mismatch, aim bot |
 | `tests/integration.test.ts` | 4 | two real WebSocket clients: room, calibration, hit, health endpoint, invalid JSON |
+| `tests/match.test.ts` | 10 | elimination/respawn modes, timer, score limit, scoreboard, winner, health/ammo pickups, grenade damage/cooldown/kill, restart |
 
-**Result of the last run: 90 tests, 90 passed, 0 failed.**
+**Result of the last run: 100 tests, 100 passed, 0 failed.**
 
 ---
 
@@ -267,10 +315,19 @@ The test run compiles the whole server with `tsc` and then executes the `node:te
 * Weapon switcher, movement stick, haptics for shot / hit / kill / damage / reload / warning.
 * Typed network protocol, ping/pong clock sync, pose streaming at 20Hz.
 
+**Match upgrade**
+* Elimination + Respawn/Score modes, server match timer, scoreboard
+  (kills x 100 + damage), server-declared winner (`MATCH_END`).
+* Health/ammo pickups on a 3m ring (15s respawn) and a 12s-cooldown grenade
+  (6m throw, 1s fuse, 3.5m blast, up to 60 falloff damage), all validated
+  by the server. Protocol bumped to **4**; Android protocol mirror updated
+  (match/scoreboard/pickup/grenade events decode; HUD rendering of the new
+  events is not device tested).
+
 **Docs and CI**
 * This README replaces the "reconstructed starter" documentation.
 * Two GitHub Actions workflows are included in `real-war-ar/.github/workflows/`
-  (`server-tests.yml` runs the 90 backend tests, `android-debug.yml` builds the debug APK). The
+  (`server-tests.yml` runs the backend tests, `android-debug.yml` builds the debug APK). The
   project lives in the `real-war-ar/` subdirectory of the repository, but GitHub only reads
   workflow definitions from `.github/workflows/` **at the repository root** - copy them there once
   to activate the automation:

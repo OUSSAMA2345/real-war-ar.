@@ -22,6 +22,28 @@ data class RemotePlayer(
     val forward: Vec3,
     val kills: Int,
     val deaths: Int,
+    val score: Int = 0,
+    val damageDealt: Int = 0,
+    val grenadeCooldownEndsAt: Long = 0L,
+)
+
+data class ScoreboardEntry(
+    val playerId: String,
+    val name: String,
+    val score: Int,
+    val kills: Int,
+    val deaths: Int,
+    val damageDealt: Int,
+    val hp: Int,
+    val alive: Boolean,
+)
+
+data class Pickup(
+    val id: String,
+    val kind: String,
+    val position: Vec3,
+    val available: Boolean,
+    val respawnAt: Long,
 )
 
 /** Everything the server can tell the client. */
@@ -82,6 +104,25 @@ sealed class ServerEvent {
 
     data class Pong(val clientTime: Long, val serverTime: Long) : ServerEvent()
 
+    data class MatchStart(val mode: String, val endsAt: Long, val scoreboard: List<ScoreboardEntry>) : ServerEvent()
+
+    data class MatchEnd(
+        val winnerId: String?,
+        val winnerName: String?,
+        val reason: String,
+        val scoreboard: List<ScoreboardEntry>,
+    ) : ServerEvent()
+
+    data class Scoreboard(val mode: String, val remainingMs: Long, val entries: List<ScoreboardEntry>) : ServerEvent()
+
+    data class PickupSpawned(val pickup: Pickup) : ServerEvent()
+
+    data class PickupTaken(val pickupId: String, val kind: String, val playerId: String, val hp: Int) : ServerEvent()
+
+    data class GrenadeThrown(val grenadeId: String, val playerId: String, val position: Vec3, val explodeAt: Long, val cooldownEndsAt: Long) : ServerEvent()
+
+    data class GrenadeExploded(val grenadeId: String, val playerId: String, val position: Vec3) : ServerEvent()
+
     data class Failure(val reason: String, val detail: String?) : ServerEvent()
 }
 
@@ -125,9 +166,42 @@ object Protocol {
                 forward = decodeVec(o, "forward"),
                 kills = o.optInt("kills", 0),
                 deaths = o.optInt("deaths", 0),
+                score = o.optInt("score", 0),
+                damageDealt = o.optInt("damageDealt", 0),
+                grenadeCooldownEndsAt = o.optLong("grenadeCooldownEndsAt", 0L),
             )
         }
         return out
+    }
+
+    fun decodeScoreboard(json: JSONObject?): List<ScoreboardEntry> {
+        val array = json?.optJSONArray("scoreboard") ?: return emptyList()
+        val out = ArrayList<ScoreboardEntry>(array.length())
+        for (i in 0 until array.length()) {
+            val o = array.optJSONObject(i) ?: continue
+            out += ScoreboardEntry(
+                playerId = o.optString("playerId"),
+                name = o.optString("name", "Player"),
+                score = o.optInt("score", 0),
+                kills = o.optInt("kills", 0),
+                deaths = o.optInt("deaths", 0),
+                damageDealt = o.optInt("damageDealt", 0),
+                hp = o.optInt("hp", 100),
+                alive = o.optBoolean("alive", true),
+            )
+        }
+        return out
+    }
+
+    fun decodePickup(o: JSONObject?): Pickup? {
+        if (o == null) return null
+        return Pickup(
+            id = o.optString("id"),
+            kind = o.optString("kind"),
+            position = decodeVec(o, "position"),
+            available = o.optBoolean("available", true),
+            respawnAt = o.optLong("respawnAt", 0L),
+        )
     }
 
     /** Decodes a raw server frame into a typed event, null when unknown. */
@@ -209,6 +283,41 @@ object Protocol {
                 playerId = json.optString("playerId"),
                 weapon = Weapon.fromId(json.optString("weapon")),
                 ammo = json.optInt("ammo", 0),
+            )
+            "MATCH_START" -> ServerEvent.MatchStart(
+                mode = json.optJSONObject("match")?.optString("mode", "RESPAWN") ?: "RESPAWN",
+                endsAt = json.optJSONObject("match")?.optLong("endsAt", 0L) ?: 0L,
+                scoreboard = decodeScoreboard(json),
+            )
+            "MATCH_END" -> ServerEvent.MatchEnd(
+                winnerId = json.optString("winnerId").takeIf { it.isNotEmpty() },
+                winnerName = json.optString("winnerName").takeIf { it.isNotEmpty() },
+                reason = json.optString("reason"),
+                scoreboard = decodeScoreboard(json),
+            )
+            "SCOREBOARD" -> ServerEvent.Scoreboard(
+                mode = json.optJSONObject("match")?.optString("mode", "RESPAWN") ?: "RESPAWN",
+                remainingMs = json.optJSONObject("match")?.optLong("remainingMs", 0L) ?: 0L,
+                entries = decodeScoreboard(json),
+            )
+            "PICKUP_SPAWNED" -> decodePickup(json.optJSONObject("pickup"))?.let { ServerEvent.PickupSpawned(it) }
+            "PICKUP_TAKEN" -> ServerEvent.PickupTaken(
+                pickupId = json.optString("pickupId"),
+                kind = json.optString("kind"),
+                playerId = json.optString("playerId"),
+                hp = json.optInt("hp", 100),
+            )
+            "GRENADE_THROWN" -> ServerEvent.GrenadeThrown(
+                grenadeId = json.optString("grenadeId"),
+                playerId = json.optString("playerId"),
+                position = decodeVec(json, "position"),
+                explodeAt = json.optLong("explodeAt", 0L),
+                cooldownEndsAt = json.optLong("cooldownEndsAt", 0L),
+            )
+            "GRENADE_EXPLODED" -> ServerEvent.GrenadeExploded(
+                grenadeId = json.optString("grenadeId"),
+                playerId = json.optString("playerId"),
+                position = decodeVec(json, "position"),
             )
             "PING" -> ServerEvent.ServerPing(json.optInt("id"), json.optLong("serverTime"))
             "PONG" -> ServerEvent.Pong(json.optLong("clientTime"), json.optLong("serverTime"))
