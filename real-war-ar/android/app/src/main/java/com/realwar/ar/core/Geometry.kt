@@ -2,8 +2,8 @@ package com.realwar.ar.core
 
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.cos
 import kotlin.math.atan2
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -19,9 +19,9 @@ data class Vec3(val x: Float, val y: Float, val z: Float) {
 
     fun dot(o: Vec3): Float = x * o.x + y * o.y + z * o.z
 
-    fun length(): Float = hypot(x, y, z)
+    fun length(): Float = sqrt(x * x + y * y + z * z)
 
-    fun distanceTo(o: Vec3): Float = hypot(x - o.x, y - o.y, z - o.z)
+    fun distanceTo(o: Vec3): Float { val dx = x - o.x; val dy = y - o.y; val dz = z - o.z; return sqrt(dx * dx + dy * dy + dz * dz) }
 
     fun normalized(): Vec3 {
         val n = length()

@@ -159,7 +159,11 @@ export function createGameServer(opts: GameServerOptions = {}): GameServerHandle
       if (type === 'CREATE_ROOM') {
         if (session.room) leaveRoom(ws);
         const code = newRoomCode(rooms);
-        const room = new GameRoom(code);
+        const room = new GameRoom(code, {
+          mode: message.mode === 'ELIMINATION' || message.mode === 'RESPAWN' ? message.mode : undefined,
+          durationMs: typeof message.durationMs === 'number' ? message.durationMs : undefined,
+          scoreLimit: typeof message.scoreLimit === 'number' ? message.scoreLimit : undefined,
+        });
         wireRoom(room);
         rooms.set(code, room);
         join(ws, room, String(message.name ?? 'Player'));

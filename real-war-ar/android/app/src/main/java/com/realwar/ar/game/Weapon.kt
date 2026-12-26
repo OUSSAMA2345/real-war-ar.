@@ -91,7 +91,7 @@ enum class Weapon(
     );
 
     /** Minimum milliseconds between two shots (10% tolerance). */
-    val fireIntervalMs: Long get() = (60_000L / rpm) * 0.9f
+    val fireIntervalMs: Long get() = ((60_000.0 / rpm) * 0.9).toLong()
 
     /** Cone half angle for the current aim mode. */
     fun spreadDeg(ads: Boolean): Float = if (ads) spreadAdsDeg else spreadHipDeg

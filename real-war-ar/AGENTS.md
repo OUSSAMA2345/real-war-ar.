@@ -9,7 +9,7 @@ Keep phone = player, 1m x 1m x 2m world-aligned hitbox, no body identification. 
   server answers with state. Never trust client side damage, ammo or position values.
 - All tunables live in `server/src/config.ts` and `server/src/weapons.ts`; the Android client mirrors
   them in `game/Weapon.kt`. Change both together.
-- Backend changes need a green `cd server && npm test` (90 tests). Android code cannot be compiled in
+- Backend changes need a green `cd server && npm test` (100 tests). Android code cannot be compiled in
   the sandbox - never claim an APK build or a device test without a log.
 
 # Conventions
